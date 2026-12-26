@@ -1,28 +1,72 @@
 
-import pandas as pd
-import numpy as np
-import bm25s
-import torch
-import math
+import os
 import time
+import numpy as np
+import pandas as pd
+import bm25s
 
 from sentence_transformers import SentenceTransformer, CrossEncoder
 
 
-# ============================================================
-# 1. LOAD DATASET
-# ============================================================
+# ==========================================
+# 1. SETTINGS
+# ==========================================
 
 DATASET_PATH = r"C:\Users\Ummu Salma\Downloads\ecommerceDataset.csv"
 
-print("\n========== LOADING DATASET ==========")
+EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+
+RERANKER_MODEL = "cross-encoder/ms-marco-TinyBERT-L-2-v2"
+
+EVALUATOR_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+
+TOP_K = 10
+
+# Search the entire dataset
+CANDIDATE_K = None
+RERANK_K = None
+
+# Automatic evaluator selects its top 20 products
+RELEVANT_COUNT = 20
+
+# Your best previously tested weights
+BM25_WEIGHT = 0.1
+SEMANTIC_WEIGHT = 0.9
+RRF_K = 60
+
+EMBEDDING_CACHE = "product_embeddings.npy"
+
+
+# ==========================================
+# 2. TEST QUERIES
+# ==========================================
+
+test_queries = [
+    "Mobile phone with good camera",
+    "Laptop for programming and gaming",
+    "Wireless Bluetooth headphones",
+    "Smart television with 4K display",
+    "Python programming books for beginners",
+    "Interesting novels for reading",
+    "Mathematics textbooks for students",
+    "Men's casual cotton shirts",
+    "Women's traditional ethnic wear",
+    "Comfortable running shoes for men"
+]
+
+
+# ==========================================
+# 3. LOAD DATASET
+# ==========================================
+
+print("\nLoading dataset...")
 
 df = pd.read_csv(DATASET_PATH, header=None)
 
 df = df.iloc[:, :2]
 df.columns = ["category", "description"]
 
-df = df.dropna(subset=["category", "description"])
+df = df.dropna()
 
 df["category"] = df["category"].astype(str).str.strip()
 df["description"] = df["description"].astype(str).str.strip()
@@ -37,52 +81,24 @@ df = df.drop_duplicates(
 ).reset_index(drop=True)
 
 descriptions = df["description"].tolist()
-categories = df["category"].tolist()
 
-print("Total Products:", len(descriptions))
-print("\nCategory Distribution:")
-print(df["category"].value_counts())
+TOTAL_PRODUCTS = len(descriptions)
 
+# Use every product
+CANDIDATE_K = TOTAL_PRODUCTS
+RERANK_K = TOTAL_PRODUCTS
 
-# ============================================================
-# 2. DEFINE 10 SEARCH QUERIES
-# ============================================================
-
-test_queries = [
-    "Mobile phone with good camera",
-    "Laptop for programming and gaming",
-    "Wireless Bluetooth headphones",
-    "Smart television with 4K display",
-    "Python programming for beginners",
-    "Novel for reading in free time",
-    "Mathematics textbook for students",
-    "Men's casual cotton shirts",
-    "Women's traditional ethnic wear",
-    "Comfortable running shoes for men"
-]
+print("Total products:", TOTAL_PRODUCTS)
+print("Categories:", df["category"].nunique())
+print("Candidate size:", CANDIDATE_K)
+print("Reranking size:", RERANK_K)
 
 
-# ============================================================
-# 3. CONFIGURATION
-# ============================================================
+# ==========================================
+# 4. BUILD BM25 INDEX
+# ==========================================
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
-
-# Increased from 200 to 500
-CANDIDATE_SIZE = 500
-
-# Initial example threshold; validate before using metrics
-RELEVANCE_THRESHOLD = 0.0
-
-print("\nUsing Device:", device)
-print("Candidate Pool:", CANDIDATE_SIZE)
-
-
-# ============================================================
-# 4. CREATE BM25 INDEX
-# ============================================================
-
-print("\n========== CREATING BM25 INDEX ==========")
+print("\nBuilding BM25 index...")
 
 corpus_tokens = bm25s.tokenize(
     descriptions,
@@ -92,88 +108,115 @@ corpus_tokens = bm25s.tokenize(
 bm25 = bm25s.BM25()
 bm25.index(corpus_tokens)
 
-print("BM25 index created successfully!")
+print("BM25 index ready.")
 
 
-# ============================================================
-# 5. LOAD SEMANTIC MODEL
-# ============================================================
+# ==========================================
+# 5. LOAD EMBEDDING MODEL
+# ==========================================
 
-print("\n========== LOADING SEMANTIC MODEL ==========")
+print("\nLoading embedding model...")
 
 embedding_model = SentenceTransformer(
-    "all-MiniLM-L6-v2",
-    device=device
+    EMBEDDING_MODEL
 )
 
-print("Semantic model loaded successfully!")
-
-
-# ============================================================
-# 6. CREATE DOCUMENT EMBEDDINGS
-# ============================================================
-
-BATCH_SIZE = 128
-
-total_batches = math.ceil(
-    len(descriptions) / BATCH_SIZE
+embedding_dimension = (
+    embedding_model.get_sentence_embedding_dimension()
 )
 
-print("\n========== CREATING DOCUMENT EMBEDDINGS ==========")
-print("Total Documents:", len(descriptions))
-print("Batch Size:", BATCH_SIZE)
-print("Total Batches:", total_batches)
 
-document_embeddings = embedding_model.encode(
-    descriptions,
-    batch_size=BATCH_SIZE,
-    show_progress_bar=True,
-    convert_to_numpy=True,
-    normalize_embeddings=True
-)
+# ==========================================
+# 6. CREATE OR LOAD EMBEDDINGS
+# ==========================================
 
-print("Embedding Shape:", document_embeddings.shape)
-print("Document embeddings created successfully!")
+if os.path.exists(EMBEDDING_CACHE):
+
+    print("\nLoading saved embeddings...")
+
+    embeddings = np.load(EMBEDDING_CACHE)
+
+    if (
+        embeddings.ndim != 2
+        or embeddings.shape[0] != TOTAL_PRODUCTS
+        or embeddings.shape[1] != embedding_dimension
+    ):
+
+        print("Embedding cache mismatch.")
+        print("Rebuilding embeddings...")
+
+        embeddings = embedding_model.encode(
+            descriptions,
+            batch_size=128,
+            show_progress_bar=True,
+            convert_to_numpy=True,
+            normalize_embeddings=True
+        )
+
+        np.save(EMBEDDING_CACHE, embeddings)
+
+else:
+
+    print("\nCreating product embeddings...")
+
+    embeddings = embedding_model.encode(
+        descriptions,
+        batch_size=128,
+        show_progress_bar=True,
+        convert_to_numpy=True,
+        normalize_embeddings=True
+    )
+
+    np.save(EMBEDDING_CACHE, embeddings)
+
+print("Embeddings ready.")
 
 
-# ============================================================
-# 7. LOAD CROSSENCODER
-# ============================================================
+# ==========================================
+# 7. LOAD CROSSENCODER MODELS
+# ==========================================
 
-print("\n========== LOADING CROSSENCODER ==========")
+print("\nLoading CrossEncoder reranker...")
 
-cross_encoder = CrossEncoder(
-    "cross-encoder/ms-marco-MiniLM-L-6-v2",
-    device=device
-)
+reranker = CrossEncoder(RERANKER_MODEL)
 
-print("CrossEncoder loaded successfully!")
+print("Reranker ready.")
+
+print("\nLoading independent evaluation model...")
+
+evaluator = CrossEncoder(EVALUATOR_MODEL)
+
+print("Evaluator ready.")
 
 
-# ============================================================
-# 8. BM25 KEYWORD SEARCH
-# ============================================================
+# ==========================================
+# 8. BM25 SEARCH
+# ==========================================
 
-def keyword_search(query, top_k=CANDIDATE_SIZE):
+def keyword_search(query):
 
     query_tokens = bm25s.tokenize(
         [query],
         stopwords="en"
     )
 
-    results, scores = bm25.retrieve(
+    scores, indices = bm25.retrieve(
         query_tokens,
-        k=min(top_k, len(descriptions))
+        k=TOTAL_PRODUCTS
     )
 
-    return results[0].tolist()
+    return [
+        int(idx)
+        for idx in indices[0]
+        if 0 <= int(idx) < TOTAL_PRODUCTS
+    ]
 
 
-# ============================================================
+# ==========================================
 # 9. SEMANTIC SEARCH
-# ============================================================
+# ==========================================
 
-def semantic_search(query, top_k=CANDIDATE_SIZE):
+def semantic_search(query):
 
     query_embedding = embedding_model.encode(
         [query],
@@ -181,323 +224,397 @@ def semantic_search(query, top_k=CANDIDATE_SIZE):
         normalize_embeddings=True
     )
 
-    similarities = np.dot(
-        document_embeddings,
+    scores = np.dot(
+        embeddings,
         query_embedding[0]
     )
 
-    top_indices = np.argsort(similarities)[::-1][:top_k]
+    indices = np.argsort(scores)[::-1]
 
-    return top_indices.tolist()
+    return [int(idx) for idx in indices]
 
 
-# ============================================================
-# 10. RECIPROCAL RANK FUSION
-# ============================================================
+# ==========================================
+# 10. WEIGHTED RRF
+# ==========================================
 
-def reciprocal_rank_fusion(
-    bm25_results,
-    semantic_results,
-    rrf_k=60,
-    top_k=CANDIDATE_SIZE
-):
+def weighted_rrf(bm25_results, semantic_results):
 
-    rrf_scores = {}
+    scores = {}
 
-    # BM25 rankings
-    for rank, doc_index in enumerate(bm25_results, start=1):
+    for rank, idx in enumerate(bm25_results):
 
-        if doc_index not in rrf_scores:
-            rrf_scores[doc_index] = 0
+        scores[idx] = scores.get(idx, 0) + (
+            BM25_WEIGHT / (RRF_K + rank + 1)
+        )
 
-        rrf_scores[doc_index] += 1 / (rrf_k + rank)
+    for rank, idx in enumerate(semantic_results):
 
-    # Semantic rankings
-    for rank, doc_index in enumerate(semantic_results, start=1):
-
-        if doc_index not in rrf_scores:
-            rrf_scores[doc_index] = 0
-
-        rrf_scores[doc_index] += 1 / (rrf_k + rank)
+        scores[idx] = scores.get(idx, 0) + (
+            SEMANTIC_WEIGHT / (RRF_K + rank + 1)
+        )
 
     ranked_results = sorted(
-        rrf_scores.items(),
+        scores,
+        key=scores.get,
+        reverse=True
+    )
+
+    return ranked_results
+
+
+# ==========================================
+# 11. CROSSENCODER RERANKING
+# ==========================================
+
+def crossencoder_rerank(query, candidates):
+
+    # Every product is reranked
+    selected_candidates = candidates[:RERANK_K]
+
+    pairs = [
+        (query, descriptions[int(idx)])
+        for idx in selected_candidates
+    ]
+
+    scores = reranker.predict(
+        pairs,
+        batch_size=64,
+        show_progress_bar=True
+    )
+
+    scores = np.asarray(scores).reshape(-1)
+
+    ranked_results = sorted(
+        zip(selected_candidates, scores),
         key=lambda item: item[1],
         reverse=True
     )
 
-    return ranked_results[:top_k]
-
-
-# ============================================================
-# 11. CROSSENCODER RERANKING
-# ============================================================
-
-def rerank_results(query, rrf_results):
-
-    candidate_indices = [
-        doc_index for doc_index, score in rrf_results
+    return [
+        int(idx)
+        for idx, score in ranked_results
     ]
 
-    rrf_score_dict = dict(rrf_results)
 
-    pairs = [
-        (query, descriptions[index])
-        for index in candidate_indices
+# ==========================================
+# 12. METRICS
+# ==========================================
+
+def calculate_metrics(results, relevant_products):
+
+    top_results = results[:TOP_K]
+
+    relevance = [
+        1 if int(idx) in relevant_products else 0
+        for idx in top_results
     ]
 
-    cross_scores = cross_encoder.predict(
-        pairs,
-        batch_size=32,
-        show_progress_bar=False
+    relevant_retrieved = sum(relevance)
+
+    precision = relevant_retrieved / TOP_K
+
+    recall = (
+        relevant_retrieved / len(relevant_products)
+        if relevant_products else 0
     )
 
-    reranked = []
-
-    for i, doc_index in enumerate(candidate_indices):
-
-        reranked.append({
-            "index": doc_index,
-            "rrf_score": rrf_score_dict[doc_index],
-            "cross_score": float(cross_scores[i])
-        })
-
-    reranked.sort(
-        key=lambda x: x["cross_score"],
-        reverse=True
+    f1 = (
+        2 * precision * recall / (precision + recall)
+        if precision + recall > 0 else 0
     )
-
-    return reranked
-
-
-# ============================================================
-# 12. EVALUATION METRICS
-# ============================================================
-
-def calculate_precision(relevance):
-
-    if not relevance:
-        return 0
-
-    return sum(relevance) / len(relevance)
-
-
-def calculate_recall(relevance, total_relevant):
-
-    if total_relevant == 0:
-        return 0
-
-    return sum(relevance) / total_relevant
-
-
-def calculate_f1(precision, recall):
-
-    if precision + recall == 0:
-        return 0
-
-    return 2 * precision * recall / (precision + recall)
-
-
-def calculate_ndcg(relevance, total_relevant):
 
     dcg = sum(
-        rel / np.log2(rank + 1)
-        for rank, rel in enumerate(relevance, start=1)
+        rel / np.log2(rank + 2)
+        for rank, rel in enumerate(relevance)
     )
 
-    ideal_count = min(10, total_relevant)
+    ideal_relevance = [
+        1
+    ] * min(TOP_K, len(relevant_products))
 
     idcg = sum(
-        1 / np.log2(rank + 1)
-        for rank in range(1, ideal_count + 1)
+        rel / np.log2(rank + 2)
+        for rank, rel in enumerate(ideal_relevance)
     )
 
-    if idcg == 0:
-        return 0
+    ndcg = dcg / idcg if idcg > 0 else 0
 
-    return dcg / idcg
+    mrr = 0
 
-
-def calculate_mrr(relevance):
-
-    for rank, rel in enumerate(relevance, start=1):
+    for rank, rel in enumerate(relevance):
 
         if rel == 1:
-            return 1 / rank
+            mrr = 1 / (rank + 1)
+            break
 
-    return 0
+    return precision, recall, f1, ndcg, mrr
 
 
-# ============================================================
-# 13. RUN ALL 10 QUERIES
-# ============================================================
+# ==========================================
+# 13. RUN ALL QUERIES
+# ==========================================
 
-evaluation_results = []
-
-print("\n")
-print("=" * 80)
-print("STARTING HYBRID SEARCH EVALUATION")
-print("=" * 80)
-
+all_results = []
 
 for query_number, query in enumerate(test_queries, start=1):
 
-    start_time = time.time()
+    print("\n" + "=" * 85)
+    print("QUERY", query_number, ":", query)
+    print("=" * 85)
 
-    print("\n")
-    print("=" * 80)
-    print(f"QUERY {query_number}: {query}")
-    print("=" * 80)
+    # --------------------------------------
+    # BM25
+    # --------------------------------------
 
-    # BM25 search: 500 candidates
-    bm25_results = keyword_search(
-        query,
-        top_k=CANDIDATE_SIZE
-    )
+    start = time.time()
 
-    # Semantic search: 500 candidates
-    semantic_results = semantic_search(
-        query,
-        top_k=CANDIDATE_SIZE
-    )
+    bm25_results = keyword_search(query)
 
-    # RRF: combine and retain up to 500 candidates
-    rrf_results = reciprocal_rank_fusion(
-        bm25_results,
-        semantic_results,
-        rrf_k=60,
-        top_k=CANDIDATE_SIZE
-    )
+    bm25_time = time.time() - start
 
-    # CrossEncoder reranking
-    final_results = rerank_results(
-        query,
-        rrf_results
-    )
+    print("BM25 searched:", len(bm25_results), "products")
 
-    # Estimated relevance for the candidate pool
-    candidate_relevance = [
-        1 if result["cross_score"] >= RELEVANCE_THRESHOLD else 0
-        for result in final_results
-    ]
+    # --------------------------------------
+    # Semantic Search
+    # --------------------------------------
 
-    total_relevant = sum(candidate_relevance)
+    start = time.time()
 
-    # Top 10 products
-    top_results = final_results[:10]
+    semantic_results = semantic_search(query)
 
-    relevance = candidate_relevance[:10]
+    semantic_time = time.time() - start
 
-    # ========================================================
-    # DISPLAY SEARCH RESULTS
-    # ========================================================
+    print("Semantic searched:", len(semantic_results), "products")
 
-    print("\n========== TOP 10 PRODUCTS ==========")
+    # --------------------------------------
+    # Standard RRF
+    # --------------------------------------
 
-    for rank, result in enumerate(top_results, start=1):
+    standard_scores = {}
 
-        index = result["index"]
+    for rank, idx in enumerate(bm25_results):
 
-        print(f"\nResult {rank}")
-        print("Category:", categories[index])
-        print("Description:", descriptions[index][:250])
-
-        print("RRF Score:", round(result["rrf_score"], 6))
-        print("CrossEncoder Score:", round(result["cross_score"], 6))
-
-        print(
-            "Estimated Relevance:",
-            "Relevant" if relevance[rank - 1] == 1
-            else "Not Relevant"
+        standard_scores[idx] = (
+            standard_scores.get(idx, 0) +
+            1 / (RRF_K + rank + 1)
         )
 
-    # ========================================================
-    # CALCULATE METRICS
-    # ========================================================
+    for rank, idx in enumerate(semantic_results):
 
-    precision = calculate_precision(relevance)
+        standard_scores[idx] = (
+            standard_scores.get(idx, 0) +
+            1 / (RRF_K + rank + 1)
+        )
 
-    recall = calculate_recall(
-        relevance,
-        total_relevant
+    standard_results = sorted(
+        standard_scores,
+        key=standard_scores.get,
+        reverse=True
     )
 
-    f1 = calculate_f1(
-        precision,
-        recall
+    # --------------------------------------
+    # Weighted RRF
+    # --------------------------------------
+
+    weighted_results = weighted_rrf(
+        bm25_results,
+        semantic_results
     )
 
-    ndcg = calculate_ndcg(
-        relevance,
-        total_relevant
+    # --------------------------------------
+    # CrossEncoder reranking
+    # --------------------------------------
+
+    print("\nReranking all products using CrossEncoder...")
+
+    start = time.time()
+
+    reranked_results = crossencoder_rerank(
+        query,
+        weighted_results
     )
 
-    mrr = calculate_mrr(relevance)
+    rerank_time = time.time() - start
 
-    search_time = time.time() - start_time
+    print("Reranking completed.")
+    print("Products reranked:", len(reranked_results))
 
-    print("\n========== QUERY EVALUATION METRICS ==========")
+    # --------------------------------------
+    # EVALUATION ON THE ENTIRE DATASET
+    # --------------------------------------
 
-    print(f"Precision@10: {precision:.4f}")
-    print(f"Candidate-pool Recall@10: {recall:.4f}")
-    print(f"Candidate-pool F1@10: {f1:.4f}")
-    print(f"Candidate-pool nDCG@10: {ndcg:.4f}")
-    print(f"Candidate-pool MRR@10: {mrr:.4f}")
-    print("Search Time:", round(search_time, 2), "seconds")
+    print("\nCreating automatic relevance judgments...")
 
-    evaluation_results.append({
-        "Query": query,
-        "Precision@10": precision,
-        "Candidate-pool Recall@10": recall,
-        "Candidate-pool F1@10": f1,
-        "Candidate-pool nDCG@10": ndcg,
-        "Candidate-pool MRR@10": mrr,
-        "Search Time": search_time
-    })
+    evaluation_pairs = [
+        (query, description)
+        for description in descriptions
+    ]
+
+    evaluation_scores = evaluator.predict(
+        evaluation_pairs,
+        batch_size=64,
+        show_progress_bar=True
+    )
+
+    evaluation_scores = np.asarray(
+        evaluation_scores
+    ).reshape(-1)
+
+    # Select the evaluator's top 20 products
+    relevant_indices = np.argsort(
+        evaluation_scores
+    )[::-1][:RELEVANT_COUNT]
+
+    relevant_products = set(
+        int(idx) for idx in relevant_indices
+    )
+
+    print(
+        "Evaluator-selected relevant products:",
+        len(relevant_products)
+    )
+
+    # --------------------------------------
+    # COMPARE FOUR METHODS
+    # --------------------------------------
+
+    systems = {
+
+        "BM25": (bm25_results, bm25_time),
+
+        "Semantic Search": (
+            semantic_results,
+            semantic_time
+        ),
+
+        "Standard RRF": (
+            standard_results,
+            0
+        ),
+
+        "Weighted RRF": (
+            weighted_results,
+            0
+        ),
+
+        "Weighted RRF + Full Reranking": (
+            reranked_results,
+            rerank_time
+        )
+    }
+
+    for system_name, (results, search_time) in systems.items():
+
+        p, r, f, n, m = calculate_metrics(
+            results,
+            relevant_products
+        )
+
+        all_results.append({
+
+            "Query": query,
+
+            "System": system_name,
+
+            "Precision@10": p,
+
+            "Recall@10": r,
+
+            "F1@10": f,
+
+            "nDCG@10": n,
+
+            "MRR@10": m,
+
+            "Search Time (sec)": search_time
+
+        })
+
+        print(
+            f"{system_name:32} | "
+            f"P={p:.4f} | "
+            f"R={r:.4f} | "
+            f"F1={f:.4f} | "
+            f"nDCG={n:.4f} | "
+            f"MRR={m:.4f}"
+        )
+
+    # --------------------------------------
+    # DISPLAY FINAL TOP 10 PRODUCTS
+    # --------------------------------------
+
+    print("\nFINAL TOP 10 PRODUCTS")
+
+    for rank, idx in enumerate(reranked_results[:TOP_K], start=1):
+
+        print("\nRank:", rank)
+        print("Product ID:", idx)
+        print("Category:", df.iloc[idx]["category"])
+        print("Description:", descriptions[idx])
 
 
-# ============================================================
-# 14. DISPLAY INDIVIDUAL QUERY METRICS
-# ============================================================
+# ==========================================
+# 14. INDIVIDUAL RESULTS
+# ==========================================
 
-results_df = pd.DataFrame(evaluation_results)
+results_df = pd.DataFrame(all_results)
 
-print("\n")
-print("=" * 110)
-print("INDIVIDUAL EVALUATION RESULTS - 10 QUERIES")
-print("=" * 110)
+print("\n\nINDIVIDUAL RESULTS")
 
 print(
-    results_df.to_string(
-        index=False,
-        float_format=lambda x: f"{x:.4f}"
-    )
+    results_df.round(4).to_string(index=False)
 )
 
 
-# ============================================================
-# 15. CALCULATE AVERAGE METRICS
-# ============================================================
+# ==========================================
+# 15. AVERAGE METRICS
+# ==========================================
 
 metric_columns = [
     "Precision@10",
-    "Candidate-pool Recall@10",
-    "Candidate-pool F1@10",
-    "Candidate-pool nDCG@10",
-    "Candidate-pool MRR@10",
-    "Search Time"
+    "Recall@10",
+    "F1@10",
+    "nDCG@10",
+    "MRR@10"
 ]
 
-average_metrics = results_df[metric_columns].mean()
+average_results = (
+    results_df
+    .groupby("System")[metric_columns]
+    .mean()
+    .reset_index()
+)
 
-print("\n")
-print("=" * 80)
-print("AVERAGE EVALUATION METRICS")
-print("=" * 80)
+print("\n\nAVERAGE METRICS")
 
-for metric, value in average_metrics.items():
-
-    print(f"{metric}: {value:.4f}")
+print(
+    average_results.round(4).to_string(index=False)
+)
 
 
-print("\n========== HYBRID SEARCH COMPLETED ==========")
+# ==========================================
+# 16. SAVE RESULTS
+# ==========================================
+
+results_df.to_csv(
+    "full_dataset_individual_results.csv",
+    index=False
+)
+
+average_results.to_csv(
+    "full_dataset_average_results.csv",
+    index=False
+)
+
+print("\n==========================================")
+print("FULL DATASET EXPERIMENT COMPLETED")
+print("==========================================")
+
+print("Total dataset products:", TOTAL_PRODUCTS)
+print("Queries tested:", len(test_queries))
+
+print("Individual results saved.")
+print("Average metrics saved.")
+
+print("Process completed successfully.")
