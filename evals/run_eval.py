@@ -28,20 +28,20 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 SCRIPT = ROOT / "Code"
 RESULTS = HERE / "results"
-HISTORY = RESULTS / "history.csv"
+HISTORY = RESULTS / "runs.csv"
 
 TOP_K = 10
 FINAL = "Final (your full pipeline)"
-METRICS = ["Precision@10", "Recall@10", "F1@10", "nDCG@10", "MRR@10"]
+RANKING = ["Recall@10", "nDCG@10", "MRR@10"]     # scored on the top 10
+SHOWN = ["Precision", "F1"]                      # scored on the results the search shows
+METRICS = SHOWN + RANKING
 LATENCY = "p95 seconds"
 
-# The bar. Each quality target is a share of the best score any search could get
-# on these questions (many have fewer than 10 right answers, so a perfect
-# Precision@10 is well below 1). Latency is in seconds per question.
-TARGET_SHARE = {
-    "Precision@10": 0.90,
+# The bar. Latency is in seconds per question.
+TARGET = {
+    "Precision": 0.75,
+    "F1": 0.80,
     "Recall@10": 0.90,
-    "F1@10": 0.90,
     "nDCG@10": 0.90,
     "MRR@10": 0.95,
 }
@@ -101,6 +101,20 @@ def calculate_metrics(results, relevant_products):
             break
 
     return precision, recall, f1, ndcg, mrr
+
+
+def ranking_metrics(results, gold):
+    _, recall, _, ndcg, mrr = calculate_metrics(results, gold)
+    return dict(zip(RANKING, (recall, ndcg, mrr)))
+
+
+def shown_metrics(shown, gold):
+    """Precision and F1 of the shown list, divided by its own length instead of 10."""
+    right = len(set(shown) & gold)
+    if right == 0:
+        return dict.fromkeys(SHOWN, 0.0)
+    precision, recall = right / len(shown), right / len(gold)
+    return dict(zip(SHOWN, (precision, 2 * precision * recall / (precision + recall))))
 
 
 # ------------------------------------------------------- loading the script
@@ -182,14 +196,17 @@ def warn_if_embeddings_are_stale(script):
 # ---------------------------------------------------------------- searching
 
 def rank_all(script, question):
-    """Return {system: ranked product numbers}, systems that repeated products, and seconds."""
+    """Return {system: ranked products}, products shown, systems with repeats, and seconds."""
     start = time.perf_counter()
+    shown = None
     bm25 = script.keyword_search(question)
     semantic = script.semantic_search(question)
     weighted = script.weighted_rrf(bm25, semantic)
     if hasattr(script, "search"):
         start = time.perf_counter()
         final = script.search(question)
+        if isinstance(final, tuple):
+            final, shown = final
     else:
         final = script.crossencoder_rerank(question, weighted)
     seconds = time.perf_counter() - start
@@ -209,7 +226,10 @@ def rank_all(script, question):
     # A product counts once, at its best position, however often a system returns it.
     unique = {name: list(dict.fromkeys(map(int, r))) for name, r in ranked.items()}
     repeats = [name for name in ranked if len(unique[name]) != len(ranked[name])]
-    return unique, repeats, seconds
+    shown = unique[FINAL][:TOP_K] if shown is None else list(dict.fromkeys(map(int, shown)))
+    if len(shown) > TOP_K:
+        sys.exit(f"search() chose {len(shown)} products to show. The most it can show is {TOP_K}.")
+    return unique, shown, repeats, seconds
 
 
 def where_lost(ranked, product):
@@ -232,7 +252,7 @@ def evaluate(script, questions):
     for n, q in enumerate(questions, start=1):
         # The script draws a progress bar for every question; keep the screen readable.
         with contextlib.redirect_stderr(io.StringIO()):
-            ranked, repeats, seconds = rank_all(script, q["question"])
+            ranked, shown, repeats, seconds = rank_all(script, q["question"])
         repeated.update(repeats)
         gold = {item["product_id"] for item in q["relevant"]}
         top = ranked[FINAL][:TOP_K]
@@ -241,13 +261,15 @@ def evaluate(script, questions):
             missed = []  # the top 10 is already full of right answers
         rows.append({
             **{k: q[k] for k in ("id", "split", "type", "question")},
-            "scores": {s: dict(zip(METRICS, calculate_metrics(r, gold))) for s, r in ranked.items()},
-            "best": dict(zip(METRICS, calculate_metrics(sorted(gold), gold))),
+            "scores": {s: ranking_metrics(r, gold) for s, r in ranked.items()},
+            "best": {**ranking_metrics(sorted(gold), gold), **shown_metrics(sorted(gold)[:TOP_K], gold)},
             "seconds": seconds,
             "top": top,
+            "shown": shown,
             "missed": missed,
             "lost": Counter(where_lost(ranked, i) for i in missed),
         })
+        rows[-1]["scores"][FINAL].update(shown_metrics(shown, gold))
         if n % 10 == 0 or n == len(questions):
             left = (time.perf_counter() - began) / n * (len(questions) - n)
             print(f"  {n}/{len(questions)} questions, about {left / 60:.1f} min left", flush=True)
@@ -287,7 +309,7 @@ def print_scorecard(split, rows, baseline):
     print(f"  {'Metric':<14}{'Start':>8}{'Last':>8}{'NOW':>8}{'TARGET':>9}{'To go':>9}{'Perfect':>9}")
     for m in METRICS:
         best = float(np.mean([r["best"][m] for r in rows]))
-        target = TARGET_SHARE[m] * best
+        target = TARGET[m]
         ok = now[m] >= target
         met += ok
         togo = "met" if ok else f"+{target - now[m]:.3f}"
@@ -298,6 +320,7 @@ def print_scorecard(split, rows, baseline):
     print(f"  {LATENCY:<14}{cell(start, LATENCY)}{cell(last, LATENCY)}{cell(now, LATENCY)}"
           f"{TARGET_LATENCY:>9.3f}{togo:>9}{'-':>9}")
     print(f"  Targets met: {met} of {len(METRICS) + 1}")
+    print(f"  Results shown per question: {np.mean([len(r['shown']) for r in rows]):.1f} on average")
     return now
 
 
@@ -319,7 +342,8 @@ def print_diagnosis(rows, label):
         types_[r["type"]].append(r)
     for name, group in sorted(types_.items(), key=lambda kv: average(kv[1], FINAL, "nDCG@10")):
         print(f"  {name:<30}nDCG {average(group, FINAL, 'nDCG@10'):.3f}"
-              f"   Recall {average(group, FINAL, 'Recall@10'):.3f}")
+              f"   Recall {average(group, FINAL, 'Recall@10'):.3f}"
+              f"   Precision {average(group, FINAL, 'Precision'):.3f}")
 
     print(f"\nWEAKEST QUESTIONS ({label})")
     for r in sorted(rows, key=lambda r: r["scores"][FINAL]["nDCG@10"])[:12]:
@@ -344,14 +368,15 @@ def save(rows, summaries, args):
             })
     with (RESULTS / "last_run.csv").open("w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["id", "split", "type", "question", *METRICS, "seconds", "top_10", "missed", "why"])
+        writer.writerow(["id", "split", "type", "question", *METRICS, "seconds", "top_10", "shown", "missed", "why"])
         for r in rows:
             if r["split"] == "validation" and not args.show_validation:
                 continue
             writer.writerow([
                 r["id"], r["split"], r["type"], r["question"],
                 *(round(r["scores"][FINAL][m], 4) for m in METRICS), round(r["seconds"], 3),
-                " ".join(map(str, r["top"])), " ".join(map(str, r["missed"])),
+                " ".join(map(str, r["top"])), " ".join(map(str, r["shown"])),
+                " ".join(map(str, r["missed"])),
                 "; ".join(f"{k} x{v}" for k, v in r["lost"].items()),
             ])
 

@@ -43,14 +43,40 @@ repeated: `--set BM25_WEIGHT=0.3 --set SEMANTIC_WEIGHT=0.7`.
 | To go | how far is left, or `met` |
 | Perfect | the best score any search could get |
 
-Perfect is below 1 for precision and F1 because most questions have fewer than 10 right
-products, so some of the 10 places can never be filled correctly. The targets are 90% of
-Perfect, and 95% for MRR. The last row is speed: 95 of 100 searches should finish within
-1 second. It has no Start value because it depends on your computer.
+| Metric | Question it answers | Target |
+|---|---|---|
+| Precision | How many of the products shown are right? | 0.75 |
+| F1 | Does the shown list balance precision with finding everything? | 0.80 |
+| Recall@10 | How many of the right products are in the top 10? | 0.90 |
+| nDCG@10 | Are the right products near the top? | 0.90 |
+| MRR@10 | How high is the first right product? | 0.95 |
+| p95 seconds | How long do 95 of 100 searches finish within? | 1 second |
+
+Speed has no Start value because it depends on your computer.
 
 Below the scores you get the stage that helps most, where right answers are lost, the
 weakest question types and the weakest questions. `evals/results/last_run.csv` has every
-question, and `evals/results/history.csv` has every run.
+question, and `evals/results/runs.csv` has every run.
+
+## Choose how many results to show
+
+Most questions have fewer than 10 right products. If the search always shows 10, the rest
+are wrong by definition, and precision cannot pass about 0.38 even with a perfect ranking.
+To reach the target, the search has to decide how many products are worth showing.
+
+Add a function `search(query)` to `Code` that returns two lists:
+
+```python
+return ranked, shown
+```
+
+- `ranked`: products, best first. Recall, nDCG and MRR use its top 10.
+- `shown`: the products a shopper would see, from 1 to 10 of them. Precision and F1 use it.
+
+The reranker's scores are a good place to start: show a product only if its score is high
+enough, or close enough to the best one. Without `search`, the top 10 are shown.
+
+Fix the ranking first. A cut-off on a poor ranking hides right products.
 
 ## Climb
 
@@ -70,9 +96,9 @@ question, and `evals/results/history.csv` has every run.
   The script only checks the file's shape, so it can reuse old vectors without telling you.
 - Keep `descriptions` as the original list in the original order. Answers are positions in
   that list. Put cleaned text or chunks in a new variable and return the original position.
-- To restructure the pipeline, add a function `search(query)` to `Code` that returns ranked
-  product positions. The scorecard uses it for the final score if it exists. Keep
-  `keyword_search`, `semantic_search` and `weighted_rrf`, which it uses for the diagnosis.
+- To restructure the pipeline, put it in `search(query)`. The scorecard uses it for the final
+  score if it exists. It can also return only `ranked`. Keep `keyword_search`,
+  `semantic_search` and `weighted_rrf`, which the scorecard uses for the diagnosis.
 
 ## The questions
 
